@@ -1,0 +1,15 @@
+{
+    "id": "663e79b8-0a73-446f-ac91-4024c60d8b9a",
+    "version": "1.0.0",
+    "platform": "all",
+    "arch": "all",
+    "name": "Gallery-to PDF",
+    "logo": "/logo.png",
+    "keywords": [],
+    "devTools": false,
+    "main": {
+        "url": "index.html",
+        "width": 420,
+        "height": 760
+    }
+}
