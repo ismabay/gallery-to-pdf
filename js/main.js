@@ -17,11 +17,18 @@ const os = require('os');
 const path = require('path');
 const { jsPDF } = window.jspdf;
 
-const EXPORT_DPI = 200;   // final render quality
-const PREVIEW_DPI = 90;   // fast preview render
+const EXPORT_DPI = 200;   // desired render quality (auto-reduced for very large custom pages, see getEffectiveDpi)
+const PREVIEW_DPI = 90;   // fast preview render (also auto-reduced)
 const MM_PER_IN = 25.4;
 const PAGE_MARGIN_MM = 6;
 const CAPTION_MM = 6;     // reserved strip height per image when captions are on
+
+// Safety limits to prevent runaway memory use / freezes on extreme custom
+// page sizes or very large batches. Actual render DPI is scaled down
+// automatically (never rejected outright) so the user still gets a result.
+const MAX_PAGE_DIMENSION_PX = 6000;   // longest side of a single rendered page
+const MAX_PAGE_PIXELS = 24_000_000;   // ~24 total megapixels per page
+const MAX_PAGES = 300;                // hard cap on pages per export run
 
 // Extensions the browser can render directly via <img>. Anything else
 // (pdf, ai, eps, psd, tiff, video, sketch, fig, etc.) falls back to
@@ -54,7 +61,7 @@ const pluginReadyPromise = new Promise((resolve) => {
 function mmToPx(mm, dpi) { return Math.round((mm / MM_PER_IN) * dpi); }
 function clamp(v, min, max) { return Math.max(min, Math.min(max, v)); }
 
-function getPageDimsPx(settings, dpi) {
+function getPageDimsInches(settings) {
   let wIn, hIn;
   if (settings.pageSize === 'custom') {
     wIn = settings.customWidthMm / MM_PER_IN;
@@ -62,9 +69,25 @@ function getPageDimsPx(settings, dpi) {
   } else {
     [wIn, hIn] = FIXED_PAGE_SIZES_IN[settings.pageSize];
   }
-  let w = wIn, h = hIn;
-  if (settings.orientation === 'landscape') [w, h] = [h, w];
-  return { w: Math.round(w * dpi), h: Math.round(h * dpi) };
+  if (settings.orientation === 'landscape') [wIn, hIn] = [hIn, wIn];
+  return { wIn, hIn };
+}
+
+function getPageDimsPx(settings, dpi) {
+  const { wIn, hIn } = getPageDimsInches(settings);
+  return { w: Math.round(wIn * dpi), h: Math.round(hIn * dpi) };
+}
+
+// Scales the desired DPI down (never up) so the rendered page never exceeds
+// MAX_PAGE_DIMENSION_PX on its longest side or MAX_PAGE_PIXELS in total —
+// this is what keeps an oversized custom page size from exhausting memory.
+function getEffectiveDpi(settings, desiredDpi) {
+  const { wIn, hIn } = getPageDimsInches(settings);
+  const longSide = Math.max(wIn, hIn, 0.1);
+  const maxDpiByDim = MAX_PAGE_DIMENSION_PX / longSide;
+  const maxDpiByArea = Math.sqrt(MAX_PAGE_PIXELS / Math.max(wIn * hIn, 0.01));
+  const capped = Math.min(desiredDpi, maxDpiByDim, maxDpiByArea);
+  return Math.max(20, Math.floor(capped));
 }
 
 function readSettings() {
@@ -539,12 +562,16 @@ async function goToPreview() {
 
     const settings = readSettings();
     cachedPreviewSettings = settings;
-    const pageLayouts = buildPages(currentImages, settings, PREVIEW_DPI);
+    const effectiveDpi = getEffectiveDpi(settings, PREVIEW_DPI);
+    let pageLayouts = buildPages(currentImages, settings, effectiveDpi);
+    const totalPages = pageLayouts.length;
+    const capNote = totalPages > MAX_PAGES ? ` (capped at ${MAX_PAGES} of ${totalPages} pages)` : '';
+    if (totalPages > MAX_PAGES) pageLayouts = pageLayouts.slice(0, MAX_PAGES);
 
     previewCanvases = [];
     for (let i = 0; i < pageLayouts.length; i++) {
-      status.textContent = `Building preview: page ${i + 1}/${pageLayouts.length}…`;
-      const canvas = await renderPageCanvas(pageLayouts[i], settings, PREVIEW_DPI);
+      status.textContent = `Building preview: page ${i + 1}/${pageLayouts.length}${capNote}…`;
+      const canvas = await renderPageCanvas(pageLayouts[i], settings, effectiveDpi);
       previewCanvases.push(canvas);
     }
 
@@ -564,58 +591,116 @@ function goBackToSettings() {
   showStep('step1');
 }
 
-// ---------- export (full resolution, never overwrites) ----------
+// ---------- export (full resolution, one page at a time, never overwrites) ----------
 
-function uniqueBaseName(base, existsCheckFn) {
-  let candidate = base;
-  let n = 1;
-  while (existsCheckFn(candidate)) {
-    candidate = `${base} (${n})`;
-    n++;
-  }
-  return candidate;
+function buildExportPages(settings) {
+  const dpi = getEffectiveDpi(settings, EXPORT_DPI);
+  let pages = buildPages(currentImages, settings, dpi);
+  const totalPages = pages.length;
+  const truncated = totalPages > MAX_PAGES;
+  if (truncated) pages = pages.slice(0, MAX_PAGES);
+  return { pages, dpi, truncated, totalPages };
 }
 
-async function renderAllPages(settings, status) {
-  const pages = buildPages(currentImages, settings, EXPORT_DPI);
-  const canvases = [];
-  for (let i = 0; i < pages.length; i++) {
-    status.textContent = `Processing page ${i + 1}/${pages.length}…`;
-    canvases.push(await renderPageCanvas(pages[i], settings, EXPORT_DPI));
+// Renders one page, extracts the data URL, then immediately releases the
+// canvas's backing store — at no point do we hold more than one full-res
+// page in memory.
+async function renderPageDataUrl(pageLayout, settings, dpi, mime, quality) {
+  const canvas = await renderPageCanvas(pageLayout, settings, dpi);
+  const dataUrl = quality != null ? canvas.toDataURL(mime, quality) : canvas.toDataURL(mime);
+  canvas.width = 0;
+  canvas.height = 0;
+  return dataUrl;
+}
+
+function reserveExclusive(filePath) {
+  try {
+    const fd = fs.openSync(filePath, 'wx'); // fails with EEXIST if the file is already there
+    fs.closeSync(fd);
+    return true;
+  } catch (e) {
+    return false;
   }
-  return canvases;
+}
+
+// Atomically reserves every filename in the export batch before any content
+// is written. If any target already exists, the whole attempt is rolled
+// back (only the placeholders *this* attempt created are removed — existing
+// files are never touched) and retried under an incremented name, so a
+// same-named file created concurrently can never be overwritten.
+function reserveBatch(baseCandidate, buildPathsFn) {
+  let base = baseCandidate;
+  let n = 1;
+  while (n <= 1000) {
+    const paths = buildPathsFn(base);
+    const created = [];
+    let ok = true;
+    for (const p of paths) {
+      if (reserveExclusive(p)) {
+        created.push(p);
+      } else {
+        ok = false;
+        break;
+      }
+    }
+    if (ok) return { base, paths };
+    created.forEach(p => { try { fs.unlinkSync(p); } catch (e) { /* best effort */ } });
+    base = `${baseCandidate} (${n})`;
+    n++;
+  }
+  throw new Error('Could not find an available filename after many attempts.');
 }
 
 async function exportToDisk(settings, format, status) {
   const outDir = await pickOutputFolder();
   if (!outDir) { status.textContent = 'Cancelled.'; return; }
 
-  const canvases = await renderAllPages(settings, status);
+  const { pages, dpi, truncated, totalPages } = buildExportPages(settings);
+  const capNote = truncated ? ` (capped at ${MAX_PAGES} of ${totalPages} pages)` : '';
 
   if (format === 'pdf') {
-    const page = getPageDimsPx(settings, EXPORT_DPI);
+    const page = getPageDimsPx(settings, dpi);
     const orientation = settings.orientation === 'landscape' ? 'l' : 'p';
-    const base = uniqueBaseName('GalleryToPDF', (name) => fs.existsSync(path.join(outDir, `${name}.pdf`)));
-    const doc = new jsPDF({ orientation, unit: 'px', format: [page.w, page.h], compress: true });
-    canvases.forEach((canvas, i) => {
-      const dataUrl = canvas.toDataURL('image/jpeg', 0.92);
-      if (i > 0) doc.addPage([page.w, page.h], orientation);
-      doc.addImage(dataUrl, 'JPEG', 0, 0, page.w, page.h, undefined, 'FAST');
-    });
-    const outPath = path.join(outDir, `${base}.pdf`);
-    fs.writeFileSync(outPath, Buffer.from(doc.output('arraybuffer')));
-    status.textContent = `Done — ${canvases.length} page(s)\n${outPath}`;
+    const { paths } = reserveBatch('GalleryToPDF', (b) => [path.join(outDir, `${b}.pdf`)]);
+    const outPath = paths[0];
+    try {
+      const doc = new jsPDF({ orientation, unit: 'px', format: [page.w, page.h], compress: true });
+      for (let i = 0; i < pages.length; i++) {
+        status.textContent = `Processing page ${i + 1}/${pages.length}${capNote}…`;
+        const dataUrl = await renderPageDataUrl(pages[i], settings, dpi, 'image/jpeg', 0.92);
+        if (i > 0) doc.addPage([page.w, page.h], orientation);
+        doc.addImage(dataUrl, 'JPEG', 0, 0, page.w, page.h, undefined, 'FAST');
+      }
+      fs.writeFileSync(outPath, Buffer.from(doc.output('arraybuffer')));
+      status.textContent = `Done — ${pages.length} page(s)${capNote}\n${outPath}`;
+    } catch (err) {
+      try { fs.unlinkSync(outPath); } catch (e) { /* best effort */ }
+      throw err;
+    }
   } else {
     const ext = format === 'png' ? 'png' : 'jpg';
-    const base = uniqueBaseName('GalleryToPDF', (name) => fs.existsSync(path.join(outDir, `${name}_01.${ext}`)));
-    canvases.forEach((canvas, i) => {
-      const dataUrl = format === 'png' ? canvas.toDataURL('image/png') : canvas.toDataURL('image/jpeg', 0.92);
-      const base64 = dataUrl.split(',')[1];
-      const num = String(i + 1).padStart(2, '0');
-      const outPath = path.join(outDir, `${base}_${num}.${ext}`);
-      fs.writeFileSync(outPath, Buffer.from(base64, 'base64'));
+    const mime = format === 'png' ? 'image/png' : 'image/jpeg';
+    const { paths } = reserveBatch('GalleryToPDF', (b) => {
+      const arr = [];
+      for (let i = 1; i <= pages.length; i++) arr.push(path.join(outDir, `${b}_${String(i).padStart(2, '0')}.${ext}`));
+      return arr;
     });
-    status.textContent = `Done — ${canvases.length} ${ext.toUpperCase()} file(s)\n${outDir}`;
+    try {
+      for (let i = 0; i < pages.length; i++) {
+        status.textContent = `Processing page ${i + 1}/${pages.length}${capNote}…`;
+        const dataUrl = format === 'png'
+          ? await renderPageDataUrl(pages[i], settings, dpi, mime)
+          : await renderPageDataUrl(pages[i], settings, dpi, mime, 0.92);
+        fs.writeFileSync(paths[i], Buffer.from(dataUrl.split(',')[1], 'base64'));
+      }
+      status.textContent = `Done — ${pages.length} ${ext.toUpperCase()} file(s)${capNote}\n${outDir}`;
+    } catch (err) {
+      // These paths were all newly created by this attempt (reserveBatch
+      // guarantees that) — safe to remove on failure, never touches
+      // pre-existing files.
+      paths.forEach(p => { try { fs.unlinkSync(p); } catch (e) { /* best effort */ } });
+      throw err;
+    }
   }
 }
 
@@ -632,38 +717,44 @@ async function exportIntoEagle(settings, format, status) {
     return;
   }
 
-  const canvases = await renderAllPages(settings, status);
+  const { pages, dpi, truncated, totalPages } = buildExportPages(settings);
+  const capNote = truncated ? ` (capped at ${MAX_PAGES} of ${totalPages} pages)` : '';
+  // Timestamped, so no collision risk with any existing file.
   const tmpDir = path.join(os.tmpdir(), `gallery-to-pdf-${Date.now()}`);
   fs.mkdirSync(tmpDir, { recursive: true });
 
   try {
     if (format === 'pdf') {
-      const page = getPageDimsPx(settings, EXPORT_DPI);
+      const page = getPageDimsPx(settings, dpi);
       const orientation = settings.orientation === 'landscape' ? 'l' : 'p';
       const doc = new jsPDF({ orientation, unit: 'px', format: [page.w, page.h], compress: true });
-      canvases.forEach((canvas, i) => {
-        const dataUrl = canvas.toDataURL('image/jpeg', 0.92);
+      for (let i = 0; i < pages.length; i++) {
+        status.textContent = `Processing page ${i + 1}/${pages.length}${capNote}…`;
+        const dataUrl = await renderPageDataUrl(pages[i], settings, dpi, 'image/jpeg', 0.92);
         if (i > 0) doc.addPage([page.w, page.h], orientation);
         doc.addImage(dataUrl, 'JPEG', 0, 0, page.w, page.h, undefined, 'FAST');
-      });
+      }
       const tmpPath = path.join(tmpDir, 'GalleryToPDF.pdf');
       fs.writeFileSync(tmpPath, Buffer.from(doc.output('arraybuffer')));
 
       status.textContent = `Adding to "${activeFolder.name}" in Eagle…`;
       await eagle.item.addFromPath(tmpPath, { name: 'Gallery to PDF', folders: [activeFolder.id] });
-      status.textContent = `Done — added to "${activeFolder.name}" in Eagle (1 file)`;
+      status.textContent = `Done — added to "${activeFolder.name}" in Eagle (1 file)${capNote}`;
     } else {
       const ext = format === 'png' ? 'png' : 'jpg';
-      for (let i = 0; i < canvases.length; i++) {
-        const dataUrl = format === 'png' ? canvases[i].toDataURL('image/png') : canvases[i].toDataURL('image/jpeg', 0.92);
-        const base64 = dataUrl.split(',')[1];
+      const mime = format === 'png' ? 'image/png' : 'image/jpeg';
+      for (let i = 0; i < pages.length; i++) {
+        status.textContent = `Processing page ${i + 1}/${pages.length}${capNote}…`;
+        const dataUrl = format === 'png'
+          ? await renderPageDataUrl(pages[i], settings, dpi, mime)
+          : await renderPageDataUrl(pages[i], settings, dpi, mime, 0.92);
         const num = String(i + 1).padStart(2, '0');
         const tmpPath = path.join(tmpDir, `GalleryToPDF_${num}.${ext}`);
-        fs.writeFileSync(tmpPath, Buffer.from(base64, 'base64'));
-        status.textContent = `Adding page ${i + 1}/${canvases.length} to "${activeFolder.name}" in Eagle…`;
+        fs.writeFileSync(tmpPath, Buffer.from(dataUrl.split(',')[1], 'base64'));
+        status.textContent = `Adding page ${i + 1}/${pages.length} to "${activeFolder.name}" in Eagle…`;
         await eagle.item.addFromPath(tmpPath, { name: `Gallery to PDF ${num}`, folders: [activeFolder.id] });
       }
-      status.textContent = `Done — added ${canvases.length} file(s) to "${activeFolder.name}" in Eagle`;
+      status.textContent = `Done — added ${pages.length} file(s) to "${activeFolder.name}" in Eagle${capNote}`;
     }
   } finally {
     try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (e) { /* best effort cleanup */ }

@@ -29,6 +29,20 @@ Justified / Waterfall contact sheet, page by page, to PDF, JPG, or PNG.
 - Preview always shows the whole page, scaled to fit — never cropped or
   scrolled.
 
+## Safety limits (Eagle review compliance)
+
+- **Never overwrites existing files.** Every filename in an export batch is
+  reserved with an exclusive create (`wx`) before any content is written.
+  If a target already exists, the whole batch retries under an incremented
+  name (`GalleryToPDF (1)`, `(2)`, ...); only placeholders created by the
+  current attempt are ever removed on rollback — pre-existing files are
+  never touched or deleted.
+- **Bounded memory use.** Render DPI is automatically reduced for very
+  large custom page sizes so a single page never exceeds ~6000px on its
+  longest side or ~24 total megapixels. Pages are rendered, written, and
+  released one at a time — never more than one full-resolution page held
+  in memory. Exports are capped at 300 pages per run.
+
 ## Install
 
 1. Eagle → Plugins → Developer Options → **New Plugin** (let Eagle generate
